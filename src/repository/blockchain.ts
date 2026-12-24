@@ -1,10 +1,11 @@
 import { Prisma } from '@prisma/client'
 import { prisma } from '../config/db'
 import { convertKeysToCamelCase } from '../helpers/validator'
+import { epochTimes, newestEpochNo } from './epoch'
 
 export async function fetchEpochDuration(limit: number) {
     const result = (await prisma.$queryRaw`
-        select e.no, e.start_time, e.end_time from epoch e order by e.id desc limit ${limit};
+        select e.no, e.start_time, e.end_time from (${epochTimes}) e order by e.no desc limit ${limit};
     `) as Record<string, any>[]
 
     type EpochDurationResponse = {
@@ -43,7 +44,7 @@ export async function fetchEpochParams(epoch_no?: number) {
                 epoch_param
             LEFT JOIN
                 cost_model ON epoch_param.cost_model_id = cost_model.id
-            WHERE epoch_no = ${epoch_no ? epoch_no : Prisma.sql`(SELECT no from epoch order by no desc limit 1)`}
+            WHERE epoch_no = ${epoch_no ? epoch_no : newestEpochNo}
             LIMIT 1;`) as Record<string, any>[]
     return result[0].epoch_param
 }

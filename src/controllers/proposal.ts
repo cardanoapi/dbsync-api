@@ -13,7 +13,7 @@ const getProposals = async (req: Request, res: Response) => {
         ? Array.isArray(req.query.type)
             ? (req.query.type as ProposalTypes[])
             : typeof req.query.type === 'string'
-            ? req.query.type.split(',').map((type) => type as ProposalTypes)
+            ? req.query.type.split(',').map((type) => type.trim() as ProposalTypes)
             : undefined
         : undefined
     const sort = req.query.sort ? (req.query.sort as SortTypes) : undefined

@@ -1,4 +1,5 @@
 import { prisma } from '../config/db'
+import { fetchNewestEpochNo } from './epoch'
 
 export async function fetchLiveTotalStake() {
     const result = (await prisma.$queryRaw`
@@ -21,20 +22,13 @@ export async function fetchLiveTotalStake() {
 }
 
 export async function fetchActiveToalStake() {
-    const latestEpoch = await prisma.epoch.findFirst({
-        orderBy: {
-            start_time: 'desc',
-        },
-        select: {
-            no: true,
-        },
-    })
+    const latestEpochNo = await fetchNewestEpochNo()
     const drepDistr = await prisma.drep_distr.aggregate({
         _sum: {
             amount: true,
         },
         where: {
-            epoch_no: latestEpoch ? (latestEpoch.no as number) : 0,
+            epoch_no: latestEpochNo,
         },
     })
     const totalVotingPower = drepDistr._sum.amount as bigint
