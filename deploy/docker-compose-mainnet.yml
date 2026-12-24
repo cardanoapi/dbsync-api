@@ -5,11 +5,11 @@ services:
       context: ..
       dockerfile: Dockerfile
     environment:
-      - DATABASE_URL=postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:5432/dbsync_${NETWORK_NAME}?connection_limit=100
+      - DATABASE_URL=postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:5432/dbsync_${NETWORK_NAME}?connection_limit=100&options=-c%20jit%3Doff
       - CORS_ENABLE=true
       - PORT=8080
-      - VIRTUAL_HOST=https://${NETWORK_NAME}.${BASE_HOSTNAME}
-      - VIRTUAL_HOST=https://${BASE_HOSTNAME}
+      - VIRTUAL_HOST=https://${NETWORK_NAME}.${BASE_HOSTNAME} -> :8080
+      - VIRTUAL_HOST=https://${BASE_HOSTNAME} -> :8080
       - ELASTIC_APM_API_KEY=$ELASTIC_APM_API_KEY
       - ELASTIC_APM_SERVER_URL=${ELASTIC_APM_SERVER_URL}
       - ELASTIC_APM_ENVIRONMENT=${NETWORK_NAME}

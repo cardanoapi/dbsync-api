@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client'
 import { combineArraysWithSameObjectKey, formatResult } from '../helpers/formatter'
 import { DrepSortType, DrepStatusType } from '../types/drep'
 import { fromHex, isHexValue } from '../helpers/validator'
+import { fetchNewestEpochNo, newestEpochNo } from './epoch'
 
 export const fetchDrepList = async (
     page = 1,
@@ -618,20 +619,13 @@ export const fetchDrepLiveStats = async (drepId: string, isScript?: boolean) => 
             (SELECT voted FROM votedGovActions) AS voted,
             (SELECT totalGovActionsAfter FROM govActionsAfter) - (SELECT voted FROM votedGovActions) AS notvoted;    
     `) as Record<string, any>[]
-    const latestEpoch = await prisma.epoch.findFirst({
-        orderBy: {
-            start_time: 'desc',
-        },
-        select: {
-            no: true,
-        },
-    })
+    const latestEpochNo = await fetchNewestEpochNo()
     const drepDistr = await prisma.drep_distr.aggregate({
         _sum: {
             amount: true,
         },
         where: {
-            epoch_no: latestEpoch ? (latestEpoch.no as number) : 0,
+            epoch_no: latestEpochNo,
         },
     })
     const totalVotingPower = drepDistr._sum.amount as bigint
@@ -799,7 +793,7 @@ export const fetchDRepActiveDelegators = async (
             SELECT json_build_object (
                     'stakeAddress', sa.view,
                     'txId', ENCODE(tx.hash, 'hex'),
-                    'epoch', e.no,
+                    'epoch', b.epoch_no,
                     'time', b.time,
                     'amount', COALESCE(SUM(uv.value), 0) +
                 COALESCE((
@@ -832,14 +826,13 @@ export const fetchDRepActiveDelegators = async (
             JOIN stake_address sa ON sa.id = lt.addr_id
             JOIN tx ON tx.id = lt.latest_tx_id
             JOIN block b ON b.id = tx.block_id
-            JOIN epoch e ON e.no = b.epoch_no
             JOIN delegation_vote dv ON dv.tx_id = lt.latest_tx_id
             JOIN drep_hash dh ON dh.id = dv.drep_hash_id
             LEFT JOIN utxo_view uv ON uv.stake_address_id = sa.id
             WHERE dh.raw = DECODE(${dRepId}, 'hex')
             AND (dh.has_script = ${scriptPart[0]} OR dh.has_script = ${scriptPart[1]})
-            AND b.epoch_no < (SELECT MAX(no) FROM epoch)
-            GROUP BY sa.view, tx.hash, e.no, b.time, lt.addr_id
+            AND b.epoch_no < ${newestEpochNo}
+            GROUP BY sa.view, tx.hash, b.epoch_no, b.time, lt.addr_id
             OFFSET ${(page ? (page < 0 ? 0 : page - 1) : 0) * (size ? size : 10)} FETCH NEXT ${size ? size : 10} ROWS ONLY`) as Record<
             string,
             any
@@ -865,7 +858,7 @@ export const fetchDRepActiveDelegators = async (
         SELECT json_build_object(
             'stakeAddress', sa.view,
             'txId', ENCODE(tx.hash, 'hex'),
-            'epoch', e.no,
+            'epoch', b.epoch_no,
             'time', b.time
             ) AS result,
             COUNT(*) OVER () AS total_count 
@@ -873,12 +866,11 @@ export const fetchDRepActiveDelegators = async (
         JOIN stake_address sa ON sa.id = lt.addr_id
         JOIN tx ON tx.id = lt.latest_tx_id
         JOIN block b on b.id = tx.block_id
-        JOIN epoch e on e.no = b.epoch_no
         JOIN delegation_vote dv on dv.tx_id = lt.latest_tx_id
         JOIN drep_hash dh on dh.id = dv.drep_hash_id
         WHERE dh.raw = DECODE(${dRepId}, 'hex')
         AND (dh.has_script = ${scriptPart[0]} OR dh.has_script = ${scriptPart[1]})
-        AND b.epoch_no < (SELECT e.no from epoch e ORDER BY e.no desc limit 1)
+        AND b.epoch_no < ${newestEpochNo}
         OFFSET ${(page ? (page < 0 ? 0 : page - 1) : 0) * (size ? size : 10)} FETCH NEXT ${size ? size : 10} ROWS ONLY`) as Record<
             string,
             any
