@@ -19,17 +19,20 @@ export const fetchDrepList = async (
     } else if (isScript === false) {
         scriptPart = [false, false]
     }
+    // Every joined subquery returns at most one row per DRep, so each DRep is listed exactly once.
     const result = (await prisma.$queryRaw`
-        WITH DRepDistr AS (SELECT *,
-                                  ROW_NUMBER() OVER (PARTITION BY drep_hash.id ORDER BY drep_distr.epoch_no DESC) AS rn
-                           FROM drep_distr
-                                    JOIN drep_hash ON drep_hash.id = drep_distr.hash_id),
-             DRepActivity AS (SELECT drep_activity AS drep_activity,
-                                     epoch_no      AS epoch_no
+        WITH DRepActivity AS (SELECT drep_activity, epoch_no
                               FROM epoch_param
                               WHERE epoch_no IS NOT NULL
                               ORDER BY epoch_no DESC
-            LIMIT 1)
+                              LIMIT 1),
+             -- voting_procedure has no index on drep_voter, so read it only once
+             LastVote AS MATERIALIZED (SELECT voting_procedure.drep_voter, MAX(block.epoch_no) AS epoch_no
+                                       FROM voting_procedure
+                                                JOIN tx ON tx.id = voting_procedure.tx_id
+                                                JOIN block ON block.id = tx.block_id
+                                       WHERE voting_procedure.drep_voter IS NOT NULL
+                                       GROUP BY voting_procedure.drep_voter)
         SELECT json_build_object(
                        'drepId', encode(dh.raw, 'hex'),
                        'credential', encode(dh.raw, 'hex'),
@@ -40,136 +43,85 @@ export const fetchDrepList = async (
                        'deposit', dr_deposit.deposit,
                        'votingPower', DRepDistr.amount,
                        'status', CASE
-                                     WHEN dr_deposit.deposit > 0 AND (DRepActivity.epoch_no -
-                                                                      Max(coalesce(block.epoch_no, block_first_register.epoch_no))) <=
-                                                                     DRepActivity.drep_activity THEN 'Active'
-                                     WHEN dr_deposit.deposit > 0 AND (DRepActivity.epoch_no -
-                                                                      Max(coalesce(block.epoch_no, block_first_register.epoch_no))) >
-                                                                     DRepActivity.drep_activity THEN 'Inactive'
+                                     WHEN dr_deposit.deposit > 0 AND activity.idle_epochs <= DRepActivity.drep_activity THEN 'Active'
+                                     WHEN dr_deposit.deposit > 0 AND activity.idle_epochs > DRepActivity.drep_activity THEN 'Inactive'
                                      WHEN dr_deposit.deposit < 0 THEN 'Retired'
                            END,
                        'latestTxHash', encode(dr_voting_anchor.tx_hash, 'hex'),
                        'latestRegistrationDate', newestRegister.time,
-                       'paymentAddress', off_chain_vote_drep_data.payment_address,
-                       'givenName', off_chain_vote_drep_data.given_name,
-                       'objectives', off_chain_vote_drep_data.objectives,
-                       'motivations', off_chain_vote_drep_data.motivations,
-                       'qualifications', off_chain_vote_drep_data.qualifications,
-                       'imageUrl', off_chain_vote_drep_data.image_url,
-                       'imageHash', off_chain_vote_drep_data.image_hash
+                       'paymentAddress', metadata.payment_address,
+                       'givenName', metadata.given_name,
+                       'objectives', metadata.objectives,
+                       'motivations', metadata.motivations,
+                       'qualifications', metadata.qualifications,
+                       'imageUrl', metadata.image_url,
+                       'imageHash', metadata.image_hash
                ) AS     result,
                COUNT(*) OVER () AS total_count
         FROM drep_hash dh
-                 JOIN (SELECT dr.id,
-                              dr.drep_hash_id,
-                              dr.deposit,
-                              ROW_NUMBER() OVER (PARTITION BY dr.drep_hash_id ORDER BY dr.tx_id DESC) AS rn
-                       FROM drep_registration dr
-                       WHERE dr.deposit IS NOT NULL) AS dr_deposit ON dr_deposit.drep_hash_id = dh.id
-            AND dr_deposit.rn = 1
-                 JOIN (SELECT dr.id,
-                              dr.drep_hash_id,
-                              dr.deposit,
-                              ROW_NUMBER() OVER (PARTITION BY dr.drep_hash_id ORDER BY dr.tx_id DESC) AS rn
-                       FROM drep_registration dr) AS latestDeposit ON latestDeposit.drep_hash_id = dh.id
-            AND latestDeposit.rn = 1
-                 LEFT JOIN (SELECT dr.id,
-                                   dr.drep_hash_id,
-                                   dr.voting_anchor_id,
-                                   ROW_NUMBER() OVER (PARTITION BY dr.drep_hash_id ORDER BY dr.tx_id DESC) AS rn, tx.hash AS tx_hash
-                            FROM drep_registration dr
-                                     JOIN tx ON tx.id = dr.tx_id
-                            WHERE dr.deposit > 0
-                               OR dr.deposit is Null) AS dr_voting_anchor ON dr_voting_anchor.drep_hash_id = dh.id
-            AND dr_voting_anchor.rn = 1
-                 LEFT JOIN (SELECT dr.id,
-                                   dr.drep_hash_id,
-                                   dr.voting_anchor_id,
-                                   ROW_NUMBER() OVER (PARTITION BY dr.drep_hash_id ORDER BY dr.tx_id DESC) AS rn, tx.hash AS tx_hash
-                            FROM drep_registration dr
-                                     JOIN tx ON tx.id = dr.tx_id
-                            WHERE dr.deposit is not null
-                              AND dr.deposit >= 0) AS dr_non_deregister_voting_anchor
-                           ON dr_non_deregister_voting_anchor.drep_hash_id = dh.id
-                               AND dr_non_deregister_voting_anchor.rn = 1
-                 LEFT JOIN (SELECT dr.id,
-                                   dr.drep_hash_id,
-                                   dr.voting_anchor_id,
-                                   ROW_NUMBER() OVER (PARTITION BY dr.drep_hash_id ORDER BY dr.tx_id DESC) AS rn
-                            FROM drep_registration dr) AS second_to_newest_drep_registration
-                           ON second_to_newest_drep_registration.drep_hash_id = dh.id
-                               AND second_to_newest_drep_registration.rn = 2
-                 LEFT JOIN DRepDistr ON DRepDistr.hash_id = dh.id
-            AND DRepDistr.rn = 1
-                 LEFT JOIN voting_anchor va ON va.id = dr_voting_anchor.voting_anchor_id
-                 LEFT JOIN voting_anchor non_deregister_voting_anchor
-                           on non_deregister_voting_anchor.id = dr_non_deregister_voting_anchor.voting_anchor_id
-                 LEFT JOIN off_chain_vote_fetch_error ON off_chain_vote_fetch_error.voting_anchor_id = va.id
-                 LEFT JOIN off_chain_vote_data ON off_chain_vote_data.voting_anchor_id = va.id
-                 LEFT JOIN off_chain_vote_drep_data
-                           on off_chain_vote_drep_data.off_chain_vote_data_id = off_chain_vote_data.id
                  CROSS JOIN DRepActivity
-                 LEFT JOIN voting_procedure AS voting_procedure ON voting_procedure.drep_voter = dh.id
-                 LEFT JOIN tx AS tx ON tx.id = voting_procedure.tx_id
-                 LEFT JOIN block AS block ON block.id = tx.block_id
-                 LEFT JOIN (SELECT block.time,
-                                   dr.drep_hash_id,
-                                   ROW_NUMBER() OVER (PARTITION BY dr.drep_hash_id ORDER BY dr.tx_id DESC) AS rn
+                 JOIN (SELECT DISTINCT ON (dr.drep_hash_id) dr.drep_hash_id, dr.deposit
+                       FROM drep_registration dr
+                       WHERE dr.deposit IS NOT NULL
+                       ORDER BY dr.drep_hash_id, dr.tx_id DESC, dr.cert_index DESC) AS dr_deposit
+                      ON dr_deposit.drep_hash_id = dh.id
+                 LEFT JOIN (SELECT DISTINCT ON (dr.drep_hash_id) dr.drep_hash_id, dr.voting_anchor_id, tx.hash AS tx_hash
+                            FROM drep_registration dr
+                                     JOIN tx ON tx.id = dr.tx_id
+                            WHERE dr.deposit > 0 OR dr.deposit IS NULL
+                            ORDER BY dr.drep_hash_id, dr.tx_id DESC, dr.cert_index DESC) AS dr_voting_anchor
+                           ON dr_voting_anchor.drep_hash_id = dh.id
+                 LEFT JOIN voting_anchor va ON va.id = dr_voting_anchor.voting_anchor_id
+                 LEFT JOIN LATERAL (SELECT drep_data.*
+                                    FROM off_chain_vote_data vote_data
+                                             JOIN off_chain_vote_drep_data drep_data
+                                                  ON drep_data.off_chain_vote_data_id = vote_data.id
+                                    WHERE vote_data.voting_anchor_id = va.id
+                                    ORDER BY drep_data.id DESC
+                                    LIMIT 1) AS metadata ON TRUE
+                 LEFT JOIN LATERAL (SELECT drep_distr.amount
+                                    FROM drep_distr
+                                    WHERE drep_distr.hash_id = dh.id
+                                    ORDER BY drep_distr.epoch_no DESC
+                                    LIMIT 1) AS DRepDistr ON TRUE
+                 LEFT JOIN (SELECT DISTINCT ON (dr.drep_hash_id) dr.drep_hash_id, block.time
                             FROM drep_registration dr
                                      JOIN tx ON tx.id = dr.tx_id
                                      JOIN block ON block.id = tx.block_id
-                            WHERE NOT (dr.deposit < 0)) AS newestRegister ON newestRegister.drep_hash_id = dh.id
-            AND newestRegister.rn = 1
-                 LEFT JOIN (SELECT dr.tx_id,
-                                   dr.drep_hash_id,
-                                   ROW_NUMBER() OVER (PARTITION BY dr.drep_hash_id ORDER BY dr.tx_id ASC) AS rn
-                            FROM drep_registration dr) AS dr_first_register
-                           ON dr_first_register.drep_hash_id = dh.id
-                               AND dr_first_register.rn = 1
-                 LEFT JOIN tx AS tx_first_register ON tx_first_register.id = dr_first_register.tx_id
-                 LEFT JOIN block AS block_first_register ON block_first_register.id = tx_first_register.block_id
+                            WHERE dr.deposit >= 0
+                            ORDER BY dr.drep_hash_id, dr.tx_id DESC, dr.cert_index DESC) AS newestRegister
+                           ON newestRegister.drep_hash_id = dh.id
+                 LEFT JOIN (SELECT DISTINCT ON (dr.drep_hash_id) dr.drep_hash_id, block.epoch_no
+                            FROM drep_registration dr
+                                     JOIN tx ON tx.id = dr.tx_id
+                                     JOIN block ON block.id = tx.block_id
+                            ORDER BY dr.drep_hash_id, dr.tx_id, dr.cert_index) AS firstRegister
+                           ON firstRegister.drep_hash_id = dh.id
+                 LEFT JOIN LastVote ON LastVote.drep_voter = dh.id
+                 CROSS JOIN LATERAL (SELECT DRepActivity.epoch_no -
+                                            COALESCE(LastVote.epoch_no, firstRegister.epoch_no) AS idle_epochs) AS activity
+        WHERE TRUE
             ${
                 drepId
                     ? isHexValue(drepId)
-                        ? Prisma.sql`WHERE dh.raw = decode(${drepId}, 'hex') and (dh.has_script = ${scriptPart[0]} OR dh.has_script = ${scriptPart[1]})`
-                        : Prisma.sql`WHERE off_chain_vote_drep_data.given_name ILIKE ${drepId + '%'}`
+                        ? Prisma.sql`AND dh.raw = decode(${drepId}, 'hex') AND (dh.has_script = ${scriptPart[0]} OR dh.has_script = ${scriptPart[1]})`
+                        : Prisma.sql`AND metadata.given_name ILIKE ${drepId + '%'}`
                     : Prisma.sql``
             }
-        GROUP BY dh.raw,
-            second_to_newest_drep_registration.voting_anchor_id,
-            dh.view,
-            dh.has_script,
-            va.url,
-            va.data_hash,
-            dr_deposit.deposit,
-            DRepDistr.amount,
-            DRepActivity.epoch_no,
-            DRepActivity.drep_activity,
-            dr_voting_anchor.tx_hash,
-            newestRegister.time,
-            latestDeposit.deposit,
-            non_deregister_voting_anchor.url,
-            off_chain_vote_fetch_error.fetch_error,
-            off_chain_vote_drep_data.payment_address,
-            off_chain_vote_drep_data.given_name,
-            off_chain_vote_drep_data.objectives,
-            off_chain_vote_drep_data.motivations,
-            off_chain_vote_drep_data.qualifications,
-            off_chain_vote_drep_data.image_url,
-            off_chain_vote_drep_data.image_hash ${
+            ${
                 status
                     ? status === 'Active'
-                        ? Prisma.sql`HAVING dr_deposit.deposit > 0 AND (DRepActivity.epoch_no - Max(coalesce(block.epoch_no, block_first_register.epoch_no))) <= DRepActivity.drep_activity`
+                        ? Prisma.sql`AND dr_deposit.deposit > 0 AND activity.idle_epochs <= DRepActivity.drep_activity`
                         : status === 'Inactive'
-                        ? Prisma.sql`HAVING dr_deposit.deposit > 0 AND (DRepActivity.epoch_no - Max(coalesce(block.epoch_no, block_first_register.epoch_no))) > DRepActivity.drep_activity`
-                        : Prisma.sql`HAVING dr_deposit.deposit < 0`
+                        ? Prisma.sql`AND dr_deposit.deposit > 0 AND activity.idle_epochs > DRepActivity.drep_activity`
+                        : Prisma.sql`AND dr_deposit.deposit < 0`
                     : Prisma.sql``
             }
-                                                ${
-                                                    sort === 'VotingPower'
-                                                        ? Prisma.sql`ORDER BY DRepDistr.amount DESC NULLS LAST`
-                                                        : Prisma.sql`ORDER BY newestRegister.time DESC`
-                                                }
+            ${
+                sort === 'VotingPower'
+                    ? Prisma.sql`ORDER BY DRepDistr.amount DESC NULLS LAST, dh.raw, dh.has_script`
+                    : Prisma.sql`ORDER BY newestRegister.time DESC, dh.raw, dh.has_script`
+            }
         OFFSET ${(page ? (page < 0 ? 0 : page - 1) : 0) * (size ? size : 10)} FETCH NEXT ${size ? size : 10} ROWS ONLY
     `) as Record<any, any>[]
     const totalCount = result.length ? Number(result[0].total_count) : 0
