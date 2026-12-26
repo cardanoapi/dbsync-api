@@ -1,32 +1,40 @@
 services:
-  ${NETWORK_NAME}:  
+  preprod:
     image: ghcr.io/cardanoapi/dbsync-api:${IMAGE_TAG}
     build:
       context: ..
       dockerfile: Dockerfile
     environment:
-      - DATABASE_URL=postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:5432/dbsync_${NETWORK_NAME}?connection_limit=100&options=-c%20jit%3Doff
+      - DATABASE_URL=postgres://${DATABASE_USER}:${DATABASE_PASSWORD}@{{.Node.Hostname}}:6432/dbsync_preprod?connection_limit=30&options=-c%20jit%3Doff
       - CORS_ENABLE=true
       - PORT=8080
-      - VIRTUAL_HOST=https://${NETWORK_NAME}.${BASE_HOSTNAME} -> :8080
+      - VIRTUAL_HOST=https://preprod.${BASE_HOSTNAME} -> :8080
       - ELASTIC_APM_API_KEY=$ELASTIC_APM_API_KEY
       - ELASTIC_APM_SERVER_URL=${ELASTIC_APM_SERVER_URL}
-      - ELASTIC_APM_ENVIRONMENT=${NETWORK_NAME}
+      - ELASTIC_APM_ENVIRONMENT=preprod
+    extra_hosts: # the database port of the node this container runs on
+      - "relay2:${RELAY2_ADDRESS}"
+      - "relay3:${RELAY3_ADDRESS}"
     networks:
       frontend-internal:
       dbsync:
       default:
         aliases:
-          - dbsync-api-${NETWORK_NAME}
-          - ${NETWORK_NAME}-dbsync
-          - dbsync-${NETWORK_NAME}
+          - dbsync-api-preprod
+          - preprod-dbsync
+          - dbsync-preprod
     deploy:
-      restart_policy:
-        delay: 10s
-
+      replicas: 2 # one per node with a database
       placement:
         constraints:
-         -  node.labels.dbsync1==true
+          - node.labels.cardano-mainnet == true
+        max_replicas_per_node: 1
+      update_config:
+        order: stop-first
+        parallelism: 1
+        delay: 30s
+      restart_policy:
+        delay: 10s
 networks:
   frontend-internal: 
     external: true
